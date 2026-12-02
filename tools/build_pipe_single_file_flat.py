@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Build BIGQMT_DRYRUN_PIPE_FLAT_ALL_IN_ONE.py.
+r"""Build BIGQMT_DRYRUN_PIPE_FLAT_ALL_IN_ONE.py.
 
 与 build_no_redis_single_file_flat.py 同机制（flat 真实代码内嵌），但强制
 **命名管道传输**——给「禁 socket、禁 pip、EDR 抓到 connect() 就杀进程」的
@@ -9,9 +9,17 @@
 与 no-redis 版的差异：
 - 不替换 zmq_transport（pipe_transport 本来就在包里，ctypes/kernel32 零依赖）；
 - 不内嵌 bigqmt_no_redis/；
-- 强制 transport=pipe + redis_enabled=False + quote_push 关（pipe 没有推送线，
-  执行回调由客户端轮询合成，#372）+ download_jobs / full_tick_cache 关
+- 强制 transport=pipe + redis_enabled=False + download_jobs / full_tick_cache 关
   （这两个需要 redis）。
+- quote_push 保持 **开**：pipe 自 #408 起有一条专用的事件管道
+  （\\.\pipe\<pipe_name>_events_<account_id>，kernel32，不是 socket），
+  on_stock_order / on_stock_trade / on_order_error 和全推都骑在上面。
+  关掉它会让客户端去订阅一条没人创建的管道 —— 订阅端对
+  ERROR_FILE_NOT_FOUND 无限静默重试（pipe_push_channel._connect_client），
+  表现为「调用全通、回调一个都不来」。#379 时代那句
+  「pipe 没有推送线，回调由客户端轮询合成 #372」已经过期：
+  xtquant_compat._exec_transport_uses_push_channel() 对 pipe 返回 True，
+  轮询合成对 pipe 不可达。
 
 用法：python tools/build_pipe_single_file_flat.py，产物在
 src/BIGQMT_DRYRUN_PIPE_FLAT_ALL_IN_ONE.py（或用 BIGQMT_BUILD_OUT 指定）。
@@ -55,7 +63,7 @@ without shipping the package alongside.
 Edit BIGQMT_ACCOUNT_ID / BIGQMT_REDIS_CONFIG below before running. The redis
 connection fields in the config are ignored in no-redis mode.
 """,
-    """All custom modules the bridge needs are embedded into this file and
+    r"""All custom modules the bridge needs are embedded into this file and
 loaded in-memory at runtime:
 
     * bigqmt_signal_trader package (all submodules)
@@ -73,10 +81,18 @@ loader below resolves relative imports against the in-memory modules, so you
 can copy this one file to a QMT python directory and run it as a strategy
 without shipping the package alongside.
 
-Callbacks: the pipe has no push channel. on_stock_order / on_stock_trade /
-on_order_error are synthesized client-side by polling queries (#372, default
-1s, BIGQMT_EXEC_POLL_SECONDS). Whole-quote push (subscribe_whole_quote) is
-disabled in this build -- poll get_full_tick instead.
+Callbacks ride a dedicated events pipe (#408), not the request/response pipe:
+\\.\pipe\<pipe_name>_events_<account_id>, server writes only. That carries
+on_stock_order / on_stock_trade / on_order_error / cancel_error and the
+whole-quote push frames, so clients subscribe there exactly like they would
+to the zmq PUB socket. quote_push is enabled for that reason -- with it off
+the client would subscribe to a pipe nobody creates and block forever, never
+falling back to the #372 query polling (which now only serves transports with
+no push wire at all).
+
+The RPC side runs in drain mode (rpc_background_threads=False): requests are
+processed on adjust ticks, so add at most one tick to a round trip and keep
+the GIL for the strategy thread.
 
 Edit BIGQMT_ACCOUNT_ID below before running.
 """)
@@ -118,16 +134,23 @@ PIPE_TEMPLATE = PIPE_TEMPLATE.replace(
     # Nothing here may dial out: redis 块不下发（懒 client 首个命令就 connect，
     # EDR 抓到就杀进程，2026-09-24 实盘）。
     BIGQMT_REDIS_CONFIG["redis_enabled"] = False
-    # pipe 没有推送线：全推推送关掉（客户端轮询 get_full_tick / 执行回调由
-    # 客户端轮询合成 #372）；下载队列和快照缓存需要 redis，一并关。
-    BIGQMT_REDIS_CONFIG["quote_push"] = {"enabled": False}
+    # 推送必须开：pipe 的事件推送走一条专用管道（#408，kernel32，不是
+    # socket，沙箱允许）。关掉它 = 服务端不建那条管道，而客户端的订阅端对
+    # ERROR_FILE_NOT_FOUND 无限静默重试，且对 pipe 不再走 #372 轮询合成 ——
+    # 结果是「调用全通、回调一个都不来」。
+    BIGQMT_REDIS_CONFIG["quote_push"] = {"enabled": True}
+    # 下面两项需要 redis，关。
     BIGQMT_REDIS_CONFIG.setdefault("download_jobs_enabled", False)
     BIGQMT_REDIS_CONFIG.setdefault("full_tick_cache_enabled", False)
     print("[bigqmt_shell] pipe mode: transport=pipe background_threads=%s "
-          "redis_enabled=False quote_push=False" % BIGQMT_REDIS_CONFIG["rpc_background_threads"])''')
+          "redis_enabled=False quote_push=True" % BIGQMT_REDIS_CONFIG["rpc_background_threads"])''')
 
 assert "transport=pipe" in PIPE_TEMPLATE and '"transport": "pipe",' in PIPE_TEMPLATE, \
     "template replacements did not land"
+assert 'BIGQMT_REDIS_CONFIG["quote_push"] = {"enabled": True}' in PIPE_TEMPLATE, \
+    "quote_push must stay enabled: the events pipe is how callbacks reach clients (#408)"
+assert "quote_push=False" not in PIPE_TEMPLATE, \
+    "stale quote_push=False wording left in the template"
 
 
 def main():
