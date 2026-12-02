@@ -2,6 +2,34 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/) 和 [语义化版本](https://semver.org/)。
 
+## [0.3.80] - 2026-12-03
+
+### 新增
+
+- **`tools/pipe_zmq_bridge.py`：命名管道 → ZMQ 远端桥**：QMT 终端只服务命名管道
+  （沙箱禁 socket），而管道是内核对象，线缆到机器边界为止；远端机器没有可连的地址。
+  这个进程装在 QMT 机器上，内侧是 `NamedPipeTransport` 客户端、外侧是 `ZmqTransport`
+  ROUTER 服务端，**字节透明**地搬运请求/响应信封。因此 `schema_version` /
+  `request_id` / `timeout_seconds` / `RequestExpired`（#303）/ 按 request_id 的
+  下单去重（#245）/ typed-payload 快路径全部原样存活，远端 SDK 只改配置
+  （`transport="zmq"` + `connect_address`），代码一行不改。事件推送同理：
+  `PipeQuotePushChannel` 订阅事件管道，再由同一进程的 `ZmqQuotePushChannel`
+  以相同 topic 重新发布（默认 RPC 端口 + 1，正是 SDK 客户端推导的地址）。
+
+  两个刻意的取舍：
+  - 桥侧管道超时 = 调用方超时 + `--grace`（默认 5s）。必须让调用方先过期，
+    否则它会拿到 `ok:false` 而抛 `RpcServerRepliedError`，`TransportTimeout`
+    与 `get_request_outcome` 的 #303 后续追问就永远不触发。
+  - 单连接：`ZmqTransport` 在 ROUTER 线程内联调用 handler，而管道客户端句柄是
+    thread-local，因此全程只有一条管道连接 —— #431 的
+    `PIPE_UNLIMITED_INSTANCES` 耗尽在这里结构上不可能发生，也不需要 worker 池。
+
+- **`tests/bigqmt_signal_trader/test_pipe_zmq_bridge.py`**：假 QMT 用生产的
+  `NamedPipeTransport` / `PipeQuotePushChannel`，断言的都是「桥不能弄丢的既有语义」：
+  透传 `timeout_seconds`、调用方自行超时（而非 ok:false 回复）、业务失败仍是正常
+  回复、8 个并发调用共享 1 条管道连接、事件原样到达远端订阅者、管道缺席时是错误
+  信封而不是挂死、策略后启动时能自愈。
+
 ## [0.3.79] - 2026-12-03
 
 ### 修复
