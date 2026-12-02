@@ -2,6 +2,28 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/) 和 [语义化版本](https://semver.org/)。
 
+## [0.3.79] - 2026-12-03
+
+### 修复
+
+- **命名管道单文件构建重新启用事件推送管道（quote_push）**：`build_pipe_single_file_flat.py`
+  自 #379 起强制 `quote_push = {"enabled": False}`，注释理由是「pipe 没有推送线，
+  执行回调由客户端轮询合成 #372」。#408 给 pipe 加了原生事件推送管道
+  （`\\.\pipe\<pipe_name>_events_<account_id>`，kernel32，不是 socket）之后这一行
+  没有同步，而客户端侧 `_exec_transport_uses_push_channel()` 已把 pipe 归入
+  「有推送通道」，不再走 #372 轮询合成。净效果：该构建部署出去，服务端不建那条
+  管道，客户端订阅端对 `ERROR_FILE_NOT_FOUND` 无限静默重试（不报错、不打日志），
+  `on_stock_order` / `on_stock_trade` 一个都不来，`order_stock` 学不到委托号。
+  现改为 `{"enabled": True}`，并加两条构建期断言防回退。
+
+### 新增
+
+- **`tools/verify_pipe_events.py`：管道部署的三段自检**：事件管道是否存在（用生产代码
+  `PipeQuotePushChannel._connect_client` 打开一次，把「无限重试」变成「N 秒内能否
+  连上」）、RPC `ping` 往返、真实 `BigQmtXtTrader` 的回调是否到达（可选全推探针）。
+  三段分别对应「调用全通、回调全无」的三个互斥成因，哪段 FAIL 就指出该修哪一层，
+  退出码 0/1 可直接做部署门禁。
+
 ## [0.3.78] - 2026-10-27
 
 ### 修复
